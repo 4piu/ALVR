@@ -331,6 +331,7 @@ dependencies = [
 name = "alvr_filesystem"
 version = "21.0.0-dev13"
 dependencies = [
+ "chrono",
  "dirs",
 ]
 
