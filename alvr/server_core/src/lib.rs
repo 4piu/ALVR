@@ -444,8 +444,16 @@ impl ServerCoreContext {
                 }
 
                 if let Some(file) = &mut *self.connection_context.video_frame_ts_file.lock() {
-                    file.write_all(format!("{},{},{}\n", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), target_timestamp.as_nanos(), is_idr as u8).as_bytes())
-                        .ok();
+                    file.write_all(
+                        format!(
+                            "{},{},{}\n",
+                            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+                            timestamp.as_nanos(),
+                            is_idr as u8
+                        )
+                        .as_bytes(),
+                    )
+                    .ok();
                 }
 
                 if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
