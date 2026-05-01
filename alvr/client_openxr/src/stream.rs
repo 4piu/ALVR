@@ -9,17 +9,17 @@ use alvr_client_core::{
 use alvr_common::{
     anyhow::Result,
     error,
-    glam::{Quat, UVec2, Vec2},
+    glam::{UVec2, Vec2},
     parking_lot::RwLock,
-    Pose, RelaxedAtomic, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
+    Pose, RelaxedAtomic, ViewParams, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
 };
 use alvr_graphics::{
     compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
 };
-use alvr_packets::{FaceData, RealTimeConfig, StreamConfig, ViewParams};
+use alvr_packets::{FaceData, RealTimeConfig, StreamConfig};
 use alvr_session::{
-    ClientsideFoveationConfig, ClientsideFoveationMode, CodecType, FoveatedEncodingConfig,
-    MediacodecProperty, PassthroughMode, UpscalingConfig,
+    ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
+    FoveatedEncodingConfig, MediacodecProperty, PassthroughMode, UpscalingConfig,
 };
 use alvr_system_info::Platform;
 use openxr as xr;
@@ -42,6 +42,7 @@ pub struct ParsedStreamConfig {
     pub passthrough: Option<PassthroughMode>,
     pub foveated_encoding_config: Option<FoveatedEncodingConfig>,
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
+    pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
     pub force_software_decoder: bool,
     pub max_buffering_frames: f32,
@@ -70,6 +71,12 @@ impl ParsedStreamConfig {
                 .clientside_foveation
                 .as_option()
                 .cloned(),
+            clientside_post_processing: config
+                .settings
+                .video
+                .clientside_post_processing
+                .as_option()
+                .cloned(),
             upscaling: config.settings.video.upscaling.as_option().cloned(),
             force_software_decoder: config.settings.video.force_software_decoder,
             max_buffering_frames: config.settings.video.max_buffering_frames,
@@ -94,6 +101,7 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    use_custom_reprojection: bool,
 }
 
 impl StreamContext {
@@ -230,6 +238,7 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            use_custom_reprojection: platform.is_yvr(),
         };
 
         this.update_reference_space();
@@ -322,6 +331,7 @@ impl StreamContext {
 
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
+        self.config.clientside_post_processing = config.clientside_post_processing.clone();
     }
 
     pub fn render(
@@ -329,6 +339,7 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder, Duration) {
+        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
@@ -344,10 +355,6 @@ impl StreamContext {
         let (timestamp, view_params, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
                 let view_params = self.core_context.report_compositor_start(timestamp);
-
-                // Avoid passing invalid timestamp to runtime
-                let timestamp =
-                    Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
 
                 self.last_good_view_params = view_params;
 
@@ -366,19 +373,63 @@ impl StreamContext {
             .wait_image(xr::Duration::INFINITE)
             .unwrap();
 
+        let (flags, maybe_views) = self
+            .xr_session
+            .locate_views(
+                xr::ViewConfigurationType::PRIMARY_STEREO,
+                xr_vsync_time,
+                &self.stage_reference_space,
+            )
+            .unwrap();
+
+        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            maybe_views
+        } else {
+            vec![crate::default_view(), crate::default_view()]
+        };
+
+        // The poses and FoVs we received from the PC runtime, which may differ and/or include
+        // altered FoVs based on settings and view conversions done for canting.
+        let input_view_params = view_params;
+        let mut output_view_params = input_view_params;
+        // Avoid passing invalid timestamp to runtime.
+        // `timestamp` is generally a current vsync time, but may be repeated if frames are
+        // dropped. Some runtimes dislike it if the timestamp is repeated for too long, so after
+        // one second we begin presenting a lagged vsync time instead.
+        let mut openxr_display_time =
+            Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
+
+        // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
+        // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
+        // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
+        if self.use_custom_reprojection {
+            output_view_params = [
+                ViewParams {
+                    pose: crate::from_xr_pose(current_headset_views[0].pose),
+                    fov: crate::from_xr_fov(current_headset_views[0].fov),
+                },
+                ViewParams {
+                    pose: crate::from_xr_pose(current_headset_views[1].pose),
+                    fov: crate::from_xr_fov(current_headset_views[1].fov),
+                },
+            ];
+
+            openxr_display_time = vsync_time;
+        }
+
         unsafe {
             self.renderer.render(
                 buffer_ptr,
                 [
                     StreamViewParams {
                         swapchain_index: left_swapchain_idx,
-                        reprojection_rotation: Quat::IDENTITY,
-                        fov: view_params[0].fov,
+                        input_view_params: input_view_params[0],
+                        output_view_params: output_view_params[0],
                     },
                     StreamViewParams {
                         swapchain_index: right_swapchain_idx,
-                        reprojection_rotation: Quat::IDENTITY,
-                        fov: view_params[1].fov,
+                        input_view_params: input_view_params[1],
+                        output_view_params: output_view_params[1],
                     },
                 ],
                 self.config.passthrough.as_ref(),
@@ -405,12 +456,19 @@ impl StreamContext {
             },
         };
 
+        let clientside_post_processing = self
+            .xr_session
+            .instance()
+            .exts()
+            .fb_composition_layer_settings
+            .and(self.config.clientside_post_processing.clone());
+
         let layer = ProjectionLayerBuilder::new(
             &self.stage_reference_space,
             [
                 xr::CompositionLayerProjectionView::new()
-                    .pose(crate::to_xr_pose(view_params[0].pose))
-                    .fov(crate::to_xr_fov(view_params[0].fov))
+                    .pose(crate::to_xr_pose(output_view_params[0].pose))
+                    .fov(crate::to_xr_fov(output_view_params[0].fov))
                     .sub_image(
                         xr::SwapchainSubImage::new()
                             .swapchain(&self.swapchains[0])
@@ -418,8 +476,8 @@ impl StreamContext {
                             .image_rect(rect),
                     ),
                 xr::CompositionLayerProjectionView::new()
-                    .pose(crate::to_xr_pose(view_params[1].pose))
-                    .fov(crate::to_xr_fov(view_params[1].fov))
+                    .pose(crate::to_xr_pose(output_view_params[1].pose))
+                    .fov(crate::to_xr_fov(output_view_params[1].fov))
                     .sub_image(
                         xr::SwapchainSubImage::new()
                             .swapchain(&self.swapchains[1])
@@ -440,9 +498,10 @@ impl StreamContext {
                             | PassthroughMode::HsvChromaKey(_)
                     ),
                 }),
+            clientside_post_processing,
         );
 
-        (layer, timestamp)
+        (layer, openxr_display_time)
     }
 }
 

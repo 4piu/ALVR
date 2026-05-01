@@ -54,10 +54,6 @@ use tracking::TrackingManager;
 
 static FILESYSTEM_LAYOUT: OnceLock<afs::Layout> = OnceLock::new();
 
-pub fn initialize_environment(layout: afs::Layout) {
-    FILESYSTEM_LAYOUT.set(layout).unwrap();
-}
-
 // This is lazily initialized when initializing logging or ServerCoreContext. So FILESYSTEM_LAYOUT
 // needs to be initialized first using initialize_environment().
 // NB: this must remain a global because only one instance should exist for the whole application
@@ -67,6 +63,13 @@ static SESSION_MANAGER: Lazy<RwLock<ServerSessionManager>> = Lazy::new(|| {
         FILESYSTEM_LAYOUT.get().map(|l| l.session()),
     ))
 });
+
+pub fn initialize_environment(layout: afs::Layout) {
+    FILESYSTEM_LAYOUT.set(layout).unwrap();
+
+    // This ensures that the session is written to disk
+    SESSION_MANAGER.write().session_mut();
+}
 
 // todo: use this as the network packet
 pub struct ViewsConfig {
@@ -336,10 +339,10 @@ impl ServerCoreContext {
 
             if session_manager_lock.settings().extra.logging.log_haptics {
                 alvr_events::send_event(EventType::Haptics(HapticsEvent {
-                    path: DEVICE_ID_TO_PATH
-                        .get(&haptics.device_id)
-                        .map(|p| (*p).to_owned())
-                        .unwrap_or_else(|| format!("Unknown (ID: {:#16x})", haptics.device_id)),
+                    path: DEVICE_ID_TO_PATH.get(&haptics.device_id).map_or_else(
+                        || format!("Unknown (ID: {:#16x})", haptics.device_id),
+                        |p| (*p).to_owned(),
+                    ),
                     duration: haptics.duration,
                     frequency: haptics.frequency,
                     amplitude: haptics.amplitude,
@@ -558,7 +561,7 @@ impl Drop for ServerCoreContext {
                 .filter(|&(_, info)| {
                     !matches!(
                         info.connection_state,
-                        ConnectionState::Disconnected | ConnectionState::Disconnecting { .. }
+                        ConnectionState::Disconnected | ConnectionState::Disconnecting
                     )
                 })
                 .map(|(hostname, _)| hostname.clone())
@@ -583,12 +586,6 @@ impl Drop for ServerCoreContext {
             let mut session_manager_lock = SESSION_MANAGER.write();
             session_manager_lock.session_mut().openvr_config =
                 connection::contruct_openvr_config(session_manager_lock.session());
-        }
-
-        dbg_server_core!("Restore drivers registration backup");
-        if let Some(backup) = SESSION_MANAGER.write().session_mut().drivers_backup.take() {
-            alvr_server_io::driver_registration(&backup.other_paths, true).ok();
-            alvr_server_io::driver_registration(&[backup.alvr_path], false).ok();
         }
 
         // todo: check if this is still needed

@@ -2,9 +2,9 @@ use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use alvr_common::{
     glam::{Quat, UVec2, Vec3},
     parking_lot::RwLock,
-    DeviceMotion, Fov, Pose, RelaxedAtomic, HEAD_ID,
+    DeviceMotion, Fov, Pose, RelaxedAtomic, ViewParams, HEAD_ID,
 };
-use alvr_packets::{FaceData, ViewParams};
+use alvr_packets::FaceData;
 use alvr_session::CodecType;
 use eframe::{
     egui::{CentralPanel, Context, RichText, Slider, ViewportBuilder},
@@ -171,7 +171,7 @@ fn tracking_thread(
         let position = Vec3::new(0.0, input_lock.height, 0.0);
 
         context.send_tracking(
-            Instant::now() - timestamp_origin,
+            timestamp_origin.elapsed(),
             vec![(
                 *HEAD_ID,
                 DeviceMotion {
@@ -267,13 +267,12 @@ fn client_thread(
                     window_output.resolution = UVec2::ZERO;
                     window_output.decoder_codec = None;
                 }
-                ClientCoreEvent::Haptics { .. } => (),
                 ClientCoreEvent::DecoderConfig { codec, .. } => {
                     got_decoder_config.set(true);
 
                     window_output.decoder_codec = Some(codec);
                 }
-                ClientCoreEvent::RealTimeConfig(_) => (),
+                ClientCoreEvent::Haptics { .. } | ClientCoreEvent::RealTimeConfig(_) => (),
             }
 
             output_sender.send(window_output.clone()).ok();

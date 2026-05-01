@@ -12,12 +12,12 @@ use alvr_common::{
     dbg_connection, debug, error, info,
     parking_lot::{Condvar, Mutex, RwLock},
     wait_rwlock, warn, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
-    Pose, RelaxedAtomic, ALVR_VERSION,
+    Pose, RelaxedAtomic, ViewParams, ALVR_VERSION,
 };
 use alvr_packets::{
-    ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, ServerControlPacket,
-    StreamConfigPacket, Tracking, VideoPacketHeader, VideoStreamingCapabilities, ViewParams, AUDIO,
-    HAPTICS, STATISTICS, TRACKING, VIDEO,
+    ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, RealTimeConfig,
+    ServerControlPacket, StreamConfigPacket, Tracking, VideoPacketHeader,
+    VideoStreamingCapabilities, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
 };
 use alvr_session::{settings_schema::Switch, SocketProtocol};
 use alvr_sockets::{
@@ -345,8 +345,7 @@ fn connection_pipeline(
                         .decoder_callback
                         .lock()
                         .as_mut()
-                        .map(|callback| callback(header.timestamp, nal))
-                        .unwrap_or(false);
+                        .is_some_and(|callback| callback(header.timestamp, nal));
 
                     if !submitted {
                         stream_corrupted = true;
@@ -521,7 +520,7 @@ fn connection_pipeline(
                     Ok(ServerControlPacket::ReservedBuffer(buffer)) => {
                         // NB: it's normal for deserialization to fail if server has different
                         // version
-                        if let Ok(config) = alvr_packets::decode_real_time_config(&buffer) {
+                        if let Ok(config) = RealTimeConfig::decode(&buffer) {
                             event_queue
                                 .lock()
                                 .push_back(ClientCoreEvent::RealTimeConfig(config));

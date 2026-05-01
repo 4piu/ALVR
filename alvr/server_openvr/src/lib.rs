@@ -15,50 +15,26 @@ mod bindings {
 use bindings::*;
 
 use alvr_common::{
-    error,
-    once_cell::sync::Lazy,
-    parking_lot::{Mutex, RwLock},
-    settings_schema::Switch,
-    warn, BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID,
-    HEAD_ID,
+    error, once_cell::sync::Lazy, parking_lot::RwLock, settings_schema::Switch, warn, BUTTON_INFO,
+    HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
 };
 use alvr_filesystem as afs;
 use alvr_packets::{ButtonValue, Haptics};
 use alvr_server_core::{HandType, ServerCoreContext, ServerCoreEvent};
 use alvr_session::{CodecType, ControllersConfig};
 use std::{
-    ffi::{c_char, c_void, CString},
+    ffi::{c_char, c_void, CString, OsStr},
     ptr,
     sync::{mpsc, Once},
     thread,
     time::{Duration, Instant},
 };
 
-static FILESYSTEM_LAYOUT: Lazy<afs::Layout> = Lazy::new(|| {
-    afs::filesystem_layout_from_openvr_driver_root_dir(
-        &alvr_server_io::get_driver_dir_from_registered().unwrap(),
-    )
-});
-
 static SERVER_CORE_CONTEXT: Lazy<RwLock<Option<ServerCoreContext>>> =
     Lazy::new(|| RwLock::new(None));
-static EVENTS_RECEIVER: Lazy<Mutex<Option<mpsc::Receiver<ServerCoreEvent>>>> =
-    Lazy::new(|| Mutex::new(None));
 
-extern "C" fn driver_ready_idle(set_default_chap: bool) {
+fn event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
     thread::spawn(move || {
-        let events_receiver = EVENTS_RECEIVER.lock().take().unwrap();
-
-        unsafe { InitOpenvrClient() };
-
-        if set_default_chap {
-            // call this when inside a new thread. Calling this on the parent thread will crash
-            // SteamVR
-            unsafe {
-                SetChaperoneArea(2.0, 2.0);
-            }
-        }
-
         if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
             context.start_connection();
         }
@@ -73,14 +49,18 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
 
             match event {
                 ServerCoreEvent::SetOpenvrProperty { device_id, prop } => {
-                    props::set_openvr_prop(device_id, prop)
+                    props::set_openvr_prop(None, device_id, prop)
                 }
-                ServerCoreEvent::ClientConnected => {
-                    unsafe {
-                        InitializeStreaming();
+                ServerCoreEvent::ClientConnected => unsafe {
+                    if InitializeStreaming() {
                         RequestDriverResync();
-                    };
-                }
+                    } else {
+                        SERVER_CORE_CONTEXT.write().take();
+
+                        ShutdownSteamvr();
+                    }
+                },
+
                 ServerCoreEvent::ClientDisconnected => unsafe { DeinitializeStreaming() },
                 ServerCoreEvent::Battery(info) => unsafe {
                     SetBattery(info.device_id, info.gauge_value, info.is_plugged)
@@ -115,18 +95,16 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
                     let controllers_config = headset_config.controllers.clone().into_option();
                     let track_body = headset_config.body_tracking.enabled();
 
-                    let tracked = controllers_config
-                        .as_ref()
-                        .map(|c| c.tracked)
-                        .unwrap_or(false);
+                    let tracked = controllers_config.as_ref().is_some_and(|c| c.tracked);
 
                     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
                         let controllers_pose_time_offset = context.get_tracker_pose_time_offset();
 
                         let ffi_head_motion = context
                             .get_device_motion(*HEAD_ID, sample_timestamp)
-                            .map(|m| tracking::to_ffi_motion(*HEAD_ID, m))
-                            .unwrap_or_else(FfiDeviceMotion::default);
+                            .map_or_else(FfiDeviceMotion::default, |m| {
+                                tracking::to_ffi_motion(*HEAD_ID, m)
+                            });
                         let ffi_left_controller_motion = context
                             .get_device_motion(*HAND_LEFT_ID, sample_timestamp)
                             .map(|m| tracking::to_ffi_motion(*HAND_LEFT_ID, m))
@@ -152,7 +130,7 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
                                     tracking::to_openvr_ffi_hand_skeleton(
                                         headset_config,
                                         *HAND_LEFT_ID,
-                                        s,
+                                        &s,
                                     )
                                 });
                             let right_hand_skeleton = context
@@ -161,7 +139,7 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
                                     tracking::to_openvr_ffi_hand_skeleton(
                                         headset_config,
                                         *HAND_RIGHT_ID,
-                                        s,
+                                        &s,
                                     )
                                 });
 
@@ -290,7 +268,22 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
     });
 }
 
-pub extern "C" fn register_buttons(device_id: u64) {
+extern "C" fn driver_ready_idle(set_default_chap: bool) {
+    thread::spawn(move || {
+        unsafe { InitOpenvrClient() };
+
+        if set_default_chap {
+            // call this when inside a new thread. Calling this on the parent thread will crash SteamVR
+            unsafe {
+                SetChaperoneArea(2.0, 2.0);
+            }
+        }
+    });
+}
+
+/// # Safety
+/// `instance_ptr` is a valid pointer to a `TrackedDevice` instance
+pub unsafe extern "C" fn register_buttons(instance_ptr: *mut c_void, device_id: u64) {
     let mapped_device_id = if device_id == *HAND_TRACKER_LEFT_ID {
         *HAND_LEFT_ID
     } else if device_id == *HAND_TRACKER_RIGHT_ID {
@@ -299,13 +292,13 @@ pub extern "C" fn register_buttons(device_id: u64) {
         device_id
     };
 
-    for id in alvr_server_core::registered_button_set() {
-        if let Some(info) = BUTTON_INFO.get(&id) {
+    for button_id in alvr_server_core::registered_button_set() {
+        if let Some(info) = BUTTON_INFO.get(&button_id) {
             if info.device_id == mapped_device_id {
-                unsafe { RegisterButton(device_id, id) };
+                unsafe { RegisterButton(instance_ptr, button_id) };
             }
         } else {
-            error!("Cannot register unrecognized button ID {id}");
+            error!("Cannot register unrecognized button ID {button_id}");
         }
     }
 }
@@ -421,23 +414,46 @@ pub unsafe extern "C" fn HmdDriverFactory(
     interface_name: *const c_char,
     return_code: *mut i32,
 ) -> *mut c_void {
+    let Ok(driver_dir) = alvr_server_io::get_driver_dir_from_registered() else {
+        return ptr::null_mut();
+    };
+    let Some(filesystem_layout) =
+        alvr_filesystem::filesystem_layout_from_openvr_driver_root_dir(&driver_dir)
+    else {
+        return ptr::null_mut();
+    };
+
+    let dashboard_process_paths = sysinfo::System::new_all()
+        .processes_by_name(OsStr::new(&afs::dashboard_fname()))
+        .filter_map(|proc| Some(proc.exe()?.to_owned()))
+        .collect::<Vec<_>>();
+
+    // Check that there is no active dashboard instance not part of this driver installation
+    // Note: if the iterator is empty, `all()` returns true
+    if !dashboard_process_paths
+        .iter()
+        .all(|path| *path == filesystem_layout.dashboard_exe())
+    {
+        return ptr::null_mut();
+    }
+
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        alvr_server_core::initialize_environment(FILESYSTEM_LAYOUT.clone());
+    ONCE.call_once(move || {
+        alvr_server_core::initialize_environment(filesystem_layout.clone());
 
         let log_to_disk = alvr_server_core::settings().extra.logging.log_to_disk;
 
         alvr_server_core::init_logging(
-            log_to_disk.then(|| FILESYSTEM_LAYOUT.session_log()),
-            Some(FILESYSTEM_LAYOUT.crash_log()),
+            log_to_disk.then(|| filesystem_layout.session_log()),
+            Some(filesystem_layout.crash_log()),
         );
 
         unsafe {
-            g_sessionPath = CString::new(FILESYSTEM_LAYOUT.session().to_string_lossy().to_string())
+            g_sessionPath = CString::new(filesystem_layout.session().to_string_lossy().to_string())
                 .unwrap()
                 .into_raw();
             g_driverRootDir = CString::new(
-                FILESYSTEM_LAYOUT
+                filesystem_layout
                     .openvr_driver_root_dir
                     .to_string_lossy()
                     .to_string(),
@@ -469,13 +485,19 @@ pub unsafe extern "C" fn HmdDriverFactory(
             WaitForVSync = Some(wait_for_vsync);
             ShutdownRuntime = Some(shutdown_driver);
 
-            CppInit();
+            // When there is already a ALVR dashboard running, initialize the HMD device early to
+            // avoid buggy SteamVR behavior
+            // NB: we already bail out before if the dashboards don't belong to this streamer
+            let early_hmd_initialization = !dashboard_process_paths.is_empty();
+
+            CppInit(early_hmd_initialization);
         }
 
         let (context, events_receiver) = ServerCoreContext::new();
 
         *SERVER_CORE_CONTEXT.write() = Some(context);
-        *EVENTS_RECEIVER.lock() = Some(events_receiver);
+
+        event_loop(events_receiver);
     });
 
     CppOpenvrEntryPoint(interface_name, return_code)

@@ -96,6 +96,7 @@ pub enum EventType {
     DriversList(Vec<PathBuf>),
     ServerRequestsSelfRestart,
     Adb(AdbEvent),
+    NewVersionFound { version: String, message: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -124,6 +125,7 @@ impl Event {
             EventType::DriversList(_) => "DRV LIST".to_string(),
             EventType::ServerRequestsSelfRestart => "RESTART".to_string(),
             EventType::Adb(_) => "ADB".to_string(),
+            EventType::NewVersionFound { .. } => "NEW VER".to_string(),
         }
     }
 
@@ -132,7 +134,9 @@ impl Event {
             EventType::Log(log_entry) => log_entry.content.clone(),
             EventType::DebugGroup { message, .. } => message.clone(),
             EventType::Session(_) => "Updated".into(),
-            EventType::StatisticsSummary(stats_summary) => serde_json::to_string(stats_summary).unwrap(),
+            EventType::StatisticsSummary(stats_summary) => {
+                serde_json::to_string(stats_summary).unwrap()
+            }
             EventType::GraphStatistics(graph_stats) => serde_json::to_string(graph_stats).unwrap(),
             EventType::Tracking(tracking) => serde_json::to_string(tracking).unwrap(),
             EventType::Buttons(buttons) => serde_json::to_string(buttons).unwrap(),
@@ -141,6 +145,7 @@ impl Event {
             EventType::DriversList(drivers) => serde_json::to_string(drivers).unwrap(),
             EventType::ServerRequestsSelfRestart => "Request for server restart".into(),
             EventType::Adb(adb) => serde_json::to_string(adb).unwrap(),
+            EventType::NewVersionFound { version, .. } => version.clone(),
         }
     }
 }

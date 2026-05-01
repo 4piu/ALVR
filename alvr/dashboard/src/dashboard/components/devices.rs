@@ -64,9 +64,10 @@ impl DevicesTab {
                         ui.horizontal(|ui| {
                             ui.add_space(10.0);
                             ui.heading(
-                                RichText::new(
-                                    "ALVR requires running SteamVR! Devices will not be discovered or connected",
-                                )
+                                RichText::new(format!(
+                                    "ALVR requires running SteamVR! {}",
+                                    "Devices will not be discovered or connected"
+                                ))
                                 .color(Color32::BLACK)
                                 .size(16.0),
                             );
@@ -272,7 +273,7 @@ fn new_clients_section(
                     .fill(theme::DARKER_BG)
                     .inner_margin(egui::vec2(15.0, 12.0))
                     .show(ui, |ui| {
-                        Grid::new(format!("{}-new-clients", hostname))
+                        Grid::new(format!("{hostname}-new-clients"))
                             .num_columns(2)
                             .spacing(egui::vec2(8.0, 8.0))
                             .show(ui, |ui| {
@@ -328,7 +329,7 @@ fn trusted_clients_section(
                     .fill(theme::DARKER_BG)
                     .inner_margin(egui::vec2(15.0, 12.0))
                     .show(ui, |ui| {
-                        Grid::new(format!("{}-clients", hostname))
+                        Grid::new(format!("{hostname}-clients"))
                             .num_columns(2)
                             .spacing(egui::vec2(8.0, 8.0))
                             .show(ui, |ui| {
@@ -344,8 +345,7 @@ fn trusted_clients_section(
                                 ui.label(format!(
                                     "{hostname}: {}",
                                     data.current_ip
-                                        .map(|ip| ip.to_string())
-                                        .unwrap_or_else(|| "Unknown IP".into()),
+                                        .map_or_else(|| "Unknown IP".into(), |ip| ip.to_string()),
                                 ));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.button("Remove").clicked() {

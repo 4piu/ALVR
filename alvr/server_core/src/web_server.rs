@@ -38,7 +38,7 @@ async fn from_request_body<T: DeserializeOwned>(request: Request<Body>) -> Resul
     )?)
 }
 
-async fn websocket<T: Clone + Send + 'static>(
+fn websocket<T: Clone + Send + 'static>(
     request: Request<Body>,
     sender: broadcast::Sender<T>,
     message_builder: impl Fn(T) -> protocol::Message + Send + Sync + 'static,
@@ -247,10 +247,12 @@ async fn http_api(
                         connection_context
                     ),
                     ServerRequest::FirewallRules(action) => {
-                        if alvr_server_io::firewall_rules(action).is_ok() {
-                            info!("Setting firewall rules succeeded!");
+                        if let Err(e) =
+                            alvr_server_io::firewall_rules(action, FILESYSTEM_LAYOUT.get().unwrap())
+                        {
+                            error!("Setting firewall rules failed! code: {e}");
                         } else {
-                            error!("Setting firewall rules failed!");
+                            info!("Setting firewall rules succeeded!");
                         }
                     }
                     ServerRequest::RegisterAlvrDriver => {
@@ -299,12 +301,9 @@ async fn http_api(
                 reply(StatusCode::BAD_REQUEST)?
             }
         }
-        "/api/events" => {
-            websocket(request, LOGGING_EVENTS_SENDER.clone(), |e| {
-                protocol::Message::Text(json::to_string(&e).unwrap())
-            })
-            .await?
-        }
+        "/api/events" => websocket(request, LOGGING_EVENTS_SENDER.clone(), |e| {
+            protocol::Message::Text(json::to_string(&e).unwrap())
+        })?,
         "/api/video-mirror" => {
             let sender = {
                 let mut sender_lock = connection_context.video_mirror_sender.lock();
@@ -322,7 +321,7 @@ async fn http_api(
                 sender.send(config.config_buffer.clone()).ok();
             }
 
-            let res = websocket(request, sender, protocol::Message::Binary).await?;
+            let res = websocket(request, sender, protocol::Message::Binary)?;
 
             connection_context
                 .events_sender

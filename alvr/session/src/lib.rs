@@ -14,18 +14,11 @@ use settings_schema::{NumberType, SchemaNode};
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    path::PathBuf,
 };
 
 // SessionSettings is similar to Settings but it contains every branch, even unused ones. This is
 // the settings representation that the UI uses.
 pub type SessionSettings = settings::SettingsDefault;
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct DriversBackup {
-    pub alvr_path: PathBuf,
-    pub other_paths: Vec<PathBuf>,
-}
 
 // This structure is used to store the minimum configuration data that ALVR driver needs to
 // initialize OpenVR before having the chance to communicate with a client. When a client is
@@ -35,6 +28,7 @@ pub struct DriversBackup {
 // dynamically.
 // todo: properties that can be set after the OpenVR initialization should be removed and set with
 // UpdateForStream.
+#[expect(clippy::pub_underscore_fields)]
 #[derive(Serialize, Deserialize, PartialEq, Default, Clone, Debug)]
 pub struct OpenvrConfig {
     pub eye_resolution_width: u32,
@@ -54,13 +48,13 @@ pub struct OpenvrConfig {
     pub enable_hdr: bool,
     pub force_hdr_srgb_correction: bool,
     pub clamp_hdr_extended_range: bool,
-    pub enable_pre_analysis: bool,
+    pub enable_amf_pre_analysis: bool,
     pub enable_vbaq: bool,
-    pub enable_hmqb: bool,
-    pub use_preproc: bool,
-    pub preproc_sigma: u32,
-    pub preproc_tor: u32,
-    pub amd_encoder_quality_preset: u32,
+    pub enable_amf_hmqb: bool,
+    pub use_amf_preproc: bool,
+    pub amf_preproc_sigma: u32,
+    pub amf_preproc_tor: u32,
+    pub encoder_quality_preset: u32,
     pub rate_control_mode: u32,
     pub filler_data: bool,
     pub entropy_coding: u32,
@@ -114,7 +108,7 @@ pub struct OpenvrConfig {
     pub _client_impl_debug: bool,
     pub _server_core_debug: bool,
     pub _client_core_debug: bool,
-    pub _conncection_debug: bool,
+    pub _connection_debug: bool,
     pub _sockets_debug: bool,
     pub _server_gfx_debug: bool,
     pub _client_gfx_debug: bool,
@@ -134,7 +128,6 @@ pub struct ClientConnectionConfig {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct SessionConfig {
     pub server_version: Version,
-    pub drivers_backup: Option<DriversBackup>,
     pub openvr_config: OpenvrConfig,
     // The hashmap key is the hostname
     pub client_connections: HashMap<String, ClientConnectionConfig>,
@@ -145,7 +138,6 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             server_version: ALVR_VERSION.clone(),
-            drivers_backup: None,
             openvr_config: OpenvrConfig {
                 // avoid realistic resolutions, as on first start, on Linux, it
                 // could trigger direct mode on an existing monitor
@@ -292,8 +284,10 @@ fn extrapolate_session_settings_from_session_settings(
                         .iter()
                         .any(|named_entry| *variant_str == named_entry.name)
                 })
-                .map(json::Value::String)
-                .unwrap_or_else(|| old_session_settings["variant"].clone());
+                .map_or_else(
+                    || old_session_settings["variant"].clone(),
+                    json::Value::String,
+                );
 
             let mut fields: json::Map<_, _> = variants
                 .iter()
@@ -429,8 +423,10 @@ fn extrapolate_session_settings_from_session_settings(
                             })
                             .collect()
                     })
-                    .map(json::Value::Array)
-                    .unwrap_or_else(|| old_session_settings["content"].clone());
+                    .map_or_else(
+                        || old_session_settings["content"].clone(),
+                        json::Value::Array,
+                    );
 
             json::json!({
                 "gui_collapsed": gui_collapsed,
@@ -476,8 +472,10 @@ fn extrapolate_session_settings_from_session_settings(
                     })
                     .collect()
             })
-            .map(json::Value::Array)
-            .unwrap_or_else(|| old_session_settings["content"].clone());
+            .map_or_else(
+                || old_session_settings["content"].clone(),
+                json::Value::Array,
+            );
 
             json::json!({
                 "gui_collapsed": gui_collapsed,

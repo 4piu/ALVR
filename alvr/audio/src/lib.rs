@@ -137,6 +137,9 @@ impl AudioDevice {
 
                 pair?
             }
+            MicrophoneDevicesConfig::VAC => {
+                microphone_pair_from_sink_name(&host, "Virtual Cable 1")?
+            }
             MicrophoneDevicesConfig::VBCable => {
                 microphone_pair_from_sink_name(&host, "CABLE Input")?
             }
@@ -148,9 +151,6 @@ impl AudioDevice {
             }
             MicrophoneDevicesConfig::VoiceMeeterVaio3 => {
                 microphone_pair_from_sink_name(&host, "VoiceMeeter VAIO3 Input")?
-            }
-            MicrophoneDevicesConfig::VAC => {
-                microphone_pair_from_sink_name(&host, "Virtual Cable 1")?
             }
             MicrophoneDevicesConfig::Custom { sink, source } => (
                 device_from_custom_config(&host, &sink)?,
@@ -475,7 +475,7 @@ pub fn receive_samples_loop(
             recovery_sample_buffer.extend(sample_buffer_ref.drain(..));
         }
 
-        if sample_buffer_ref.len() == 0 || data.had_packet_loss() {
+        if sample_buffer_ref.is_empty() || data.had_packet_loss() {
             recovery_sample_buffer.extend(&new_samples);
 
             if recovery_sample_buffer.len() / channels_count
@@ -525,8 +525,8 @@ pub fn receive_samples_loop(
                 let volume = f as f32 / batch_frames_count as f32;
                 for c in 0..channels_count {
                     let index = f * channels_count + c;
-                    sample_buffer_ref[index] =
-                        sample_buffer_ref[index] * volume + drained_samples[index] * (1. - volume);
+                    sample_buffer_ref[index] = sample_buffer_ref[index]
+                        .mul_add(volume, drained_samples[index] * (1. - volume));
                 }
             }
         }
