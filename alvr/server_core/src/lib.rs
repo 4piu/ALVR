@@ -40,6 +40,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::Write,
+    path::PathBuf,
     sync::{
         Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -113,13 +114,52 @@ pub struct ConnectionContext {
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     video_recording_file: Mutex<Option<File>>,
     video_frame_ts_file: Mutex<Option<File>>,
+    recording_session_dir: Mutex<Option<PathBuf>>,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
 }
 
+// Starts a new recording session: picks a fresh dated subfolder under the configured (or
+// default) recording directory, then creates the first segment file inside it. Subsequent
+// segments (e.g. from rolling_video_files rollovers) reuse this same session folder via
+// `create_recording_file`, so a whole recording session's files stay grouped together.
+pub fn start_recording_session(connection_context: &ConnectionContext, settings: &Settings) {
+    if connection_context.recording_session_dir.lock().is_some() {
+        warn!("Recording is already in progress, ignoring start request");
+        return;
+    }
+
+    let recording_dir_setting = &settings.extra.capture.recording_dir;
+    let parent_dir = if recording_dir_setting.is_empty() {
+        FILESYSTEM_LAYOUT.get().unwrap().log_dir.clone()
+    } else {
+        PathBuf::from(recording_dir_setting)
+    };
+
+    let session_dir = parent_dir.join(chrono::Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string());
+
+    if let Err(e) = std::fs::create_dir_all(&session_dir) {
+        error!("Failed to create recording session directory: {e}");
+        return;
+    }
+
+    *connection_context.recording_session_dir.lock() = Some(session_dir);
+
+    create_recording_file(connection_context, settings);
+
+    alvr_events::send_event(EventType::RecordingState { is_recording: true });
+}
+
+// Creates a new segment file within the current recording session's folder. Called for the
+// first segment (from `start_recording_session`) and for every rolling_video_files rollover.
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
+    let Some(session_dir) = connection_context.recording_session_dir.lock().clone() else {
+        error!("Tried to create a recording segment without an active recording session");
+        return;
+    };
+
     let codec = settings.video.preferred_codec;
     let ext = match codec {
         CodecType::H264 => "h264",
@@ -127,7 +167,7 @@ pub fn create_recording_file(connection_context: &ConnectionContext, settings: &
         CodecType::AV1 => "av1",
     };
 
-    let video_path = FILESYSTEM_LAYOUT.get().unwrap().log_dir.join(format!(
+    let video_path = session_dir.join(format!(
         "recording.{}.{ext}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
@@ -162,14 +202,24 @@ pub fn create_recording_file(connection_context: &ConnectionContext, settings: &
 }
 
 pub fn close_recording_file(connection_context: &ConnectionContext) {
+    let was_recording = connection_context.video_recording_file.lock().is_some();
+
     if let Some(file) = &mut *connection_context.video_recording_file.lock() {
         file.flush().ok();
-        *connection_context.video_recording_file.lock() = None;
     }
+    *connection_context.video_recording_file.lock() = None;
 
     if let Some(file) = &mut *connection_context.video_frame_ts_file.lock() {
         file.flush().ok();
-        *connection_context.video_frame_ts_file.lock() = None;
+    }
+    *connection_context.video_frame_ts_file.lock() = None;
+
+    *connection_context.recording_session_dir.lock() = None;
+
+    if was_recording {
+        alvr_events::send_event(EventType::RecordingState {
+            is_recording: false,
+        });
     }
 }
 
@@ -254,6 +304,7 @@ impl ServerCoreContext {
             video_mirror_sender: Mutex::new(None),
             video_recording_file: Mutex::new(None),
             video_frame_ts_file: Mutex::new(None),
+            recording_session_dir: Mutex::new(None),
             connection_threads: Mutex::new(Vec::new()),
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
@@ -426,12 +477,19 @@ impl ServerCoreContext {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
             }
 
-            if let Switch::Enabled(config) = &SESSION_MANAGER
-                .read()
-                .settings()
-                .extra
-                .capture
-                .rolling_video_files
+            // Only roll over segments while a recording session is actually active, otherwise
+            // this would keep forcing needless IDRs and erroring on file creation.
+            if self
+                .connection_context
+                .recording_session_dir
+                .lock()
+                .is_some()
+                && let Switch::Enabled(config) = &SESSION_MANAGER
+                    .read()
+                    .settings()
+                    .extra
+                    .capture
+                    .rolling_video_files
                 && Instant::now()
                     > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
             {

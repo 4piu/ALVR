@@ -1362,7 +1362,7 @@ fn connection_pipeline(
     }
     if initial_settings.extra.capture.startup_video_recording {
         info!("Creating recording file");
-        crate::create_recording_file(&ctx, session_manager_lock.settings());
+        crate::start_recording_session(&ctx, session_manager_lock.settings());
     }
 
     session_manager_lock.update_client_connections(

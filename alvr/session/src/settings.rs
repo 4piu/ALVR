@@ -1593,6 +1593,18 @@ pub struct CaptureConfig {
 
     #[schema(flag = "steamvr-restart")]
     pub capture_frame_dir: String,
+
+    #[schema(strings(
+        display_name = "Recording storage directory",
+        help = "Parent directory where video recordings are saved. Each recording session gets its own subfolder named after its start time. Leave empty to use the default log directory."
+    ))]
+    pub recording_dir: String,
+
+    #[schema(strings(
+        display_name = "Recording shortcut",
+        help = "Keyboard shortcut to toggle recording start/stop from the dashboard, e.g. \"F9\" or \"Ctrl+Shift+R\"."
+    ))]
+    pub recording_shortcut: String,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2284,6 +2296,8 @@ pub fn session_settings_default() -> SettingsDefault {
                 } else {
                     "".into()
                 },
+                recording_dir: "".into(),
+                recording_shortcut: "F9".into(),
             },
             patches: PatchesDefault {
                 linux_async_compute: false,

@@ -197,11 +197,11 @@ async fn capture_frame(State(ctx): State<Arc<ConnectionContext>>) {
 }
 
 async fn start_recording(State(ctx): State<Arc<ConnectionContext>>) {
-    crate::create_recording_file(&ctx, crate::SESSION_MANAGER.read().settings())
+    crate::start_recording_session(&ctx, crate::SESSION_MANAGER.read().settings())
 }
 
 async fn stop_recording(State(ctx): State<Arc<ConnectionContext>>) {
-    *ctx.video_recording_file.lock() = None;
+    crate::close_recording_file(&ctx)
 }
 
 async fn add_firewall_rules() {

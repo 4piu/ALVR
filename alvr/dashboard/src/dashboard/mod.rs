@@ -44,6 +44,44 @@ pub enum ServerRequest {
     ShutdownSteamvr,
 }
 
+// Parses shortcut specs like "F9" or "Ctrl+Shift+R" into an egui shortcut.
+fn parse_recording_shortcut(spec: &str) -> Option<egui::KeyboardShortcut> {
+    fn title_case(s: &str) -> String {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(c) => c.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase(),
+            None => String::new(),
+        }
+    }
+
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut rest = spec.trim();
+
+    while let Some(idx) = rest.find('+') {
+        let (prefix, remainder) = rest.split_at(idx);
+        let remainder = remainder[1..].trim();
+
+        match prefix.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.ctrl = true,
+            "shift" => modifiers.shift = true,
+            "alt" => modifiers.alt = true,
+            _ => return None,
+        }
+
+        rest = remainder;
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    modifiers.command = modifiers.ctrl;
+
+    egui::Key::from_name(rest)
+        .or_else(|| egui::Key::from_name(&title_case(rest)))
+        .map(|key| egui::KeyboardShortcut::new(modifiers, key))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Tab {
     Devices,
@@ -74,6 +112,9 @@ pub struct Dashboard {
     new_version_popup: Option<components::NewVersionPopup>,
     setup_wizard_open: bool,
     session: Option<SessionConfig>,
+    is_recording: bool,
+    recording_shortcut: Option<egui::KeyboardShortcut>,
+    recording_shortcut_text: String,
 }
 
 impl Dashboard {
@@ -111,6 +152,9 @@ impl Dashboard {
             setup_wizard_open: false,
             session: None,
             new_version_popup: None,
+            is_recording: false,
+            recording_shortcut: None,
+            recording_shortcut_text: String::new(),
         }
     }
 
@@ -147,6 +191,13 @@ impl eframe::App for Dashboard {
 
         let connected_to_server = self.data_sources.server_connected();
 
+        // If the streamer process is gone (e.g. it crashed), there's no way for it to have sent
+        // a final RecordingState{false} event, so the indicator would otherwise stay stuck on
+        // "Recording" forever. Nothing can be recording without a live streamer connection.
+        if !connected_to_server {
+            self.is_recording = false;
+        }
+
         while let Some(event) = self.data_sources.poll_event() {
             self.logs_tab.push_event(event.inner.clone());
 
@@ -163,6 +214,11 @@ impl eframe::App for Dashboard {
                 }
                 EventType::Session(session) => {
                     let settings = session.to_settings();
+
+                    self.recording_shortcut_text =
+                        settings.extra.capture.recording_shortcut.clone();
+                    self.recording_shortcut =
+                        parse_recording_shortcut(&self.recording_shortcut_text);
 
                     self.connections_tab.update_client_list(&session);
                     self.settings_tab.update_session(&session.session_settings);
@@ -187,10 +243,21 @@ impl eframe::App for Dashboard {
                 EventType::NewVersionFound { version, message } => {
                     self.new_version_popup = Some(NewVersionPopup::new(version, message));
                 }
+                EventType::RecordingState { is_recording } => self.is_recording = is_recording,
                 EventType::DebugGroup { .. }
                 | EventType::Tracking(_)
                 | EventType::Buttons(_)
                 | EventType::Haptics(_) => (),
+            }
+        }
+
+        if let Some(shortcut) = &self.recording_shortcut {
+            if connected_to_server && ui.ctx().input_mut(|i| i.consume_shortcut(shortcut)) {
+                requests.push(if self.is_recording {
+                    ServerRequest::StopRecording
+                } else {
+                    ServerRequest::StartRecording
+                });
             }
         }
 
@@ -324,7 +391,11 @@ impl eframe::App for Dashboard {
                             }
                             Tab::Logs => self.logs_tab.ui(ui),
                             Tab::Debug => {
-                                if let Some(request) = components::debug_tab_ui(ui) {
+                                if let Some(request) = components::debug_tab_ui(
+                                    ui,
+                                    self.is_recording,
+                                    &self.recording_shortcut_text,
+                                ) {
                                     requests.push(request);
                                 }
                             }
